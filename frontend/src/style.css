@@ -1,0 +1,109 @@
+*, *::before, *::after {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+body {
+  font-family: monospace;
+  background: #0e0e0e;
+  color: #e0e0e0;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  min-height: 100vh;
+}
+
+#app {
+  width: 100%;
+  max-width: 480px;
+  padding: 2rem;
+}
+
+/* --- join screen --- */
+
+.join {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+}
+
+.join h1 {
+  font-size: 1rem;
+  font-weight: normal;
+  color: #666;
+}
+
+.join input {
+  font-family: monospace;
+  font-size: 2rem;
+  letter-spacing: 0.4em;
+  background: #1a1a1a;
+  border: 1px solid #333;
+  color: #e0e0e0;
+  padding: 0.5rem 0.75rem;
+  width: 100%;
+  outline: none;
+}
+
+.join input:focus {
+  border-color: #666;
+}
+
+.join button {
+  font-family: monospace;
+  font-size: 1rem;
+  background: #e0e0e0;
+  color: #0e0e0e;
+  border: none;
+  padding: 0.5rem 1rem;
+  cursor: pointer;
+  align-self: flex-start;
+}
+
+.join button:hover {
+  background: #fff;
+}
+
+.join .error {
+  color: #e05050;
+  font-size: 0.85rem;
+  min-height: 1em;
+}
+
+/* --- connected screen --- */
+
+.connected {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+}
+
+.connected .status {
+  color: #555;
+  font-size: 0.85rem;
+}
+
+.connected .status span {
+  color: #aaa;
+}
+
+
+.event-log {
+  display: flex;
+  flex-direction: column-reverse;
+  gap: 0.25rem;
+  max-height: 70vh;
+  overflow-y: auto;
+}
+
+.event-log .entry {
+  font-size: 0.8rem;
+  color: #777;
+  border-left: 2px solid #222;
+  padding-left: 0.5rem;
+}
+
+.event-log .entry .ts     { color: #444; }
+.event-log .entry .status { color: #7ec8e3; }
+.event-log .entry .data   { color: #b5d98a; }
