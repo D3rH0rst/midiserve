@@ -1,138 +1,110 @@
-// AudioWorklet processor backed by FluidSynth WASM.
-// libfluidsynth-*.js must be addModule'd before this file — it defines FluidsynthModule.
+// AudioWorklet processor for FluidSynth.
+// Main thread passes { libSrc, wasmModule } via processorOptions.
+// libSrc  — all-in-one Emscripten JS bundle (export default stripped, embedded
+//            WASM data URI replaced with "")
+// wasmModule — pre-compiled WebAssembly.Module from the all-in-one's embedded WASM
 
 /* global currentFrame, sampleRate */
 
 const BLOCK = 128;
+const pending = [];
 
-let M         = null; // FluidSynth Emscripten module, set once WASM is ready
-let synth     = 0;
-let sfId      = -1;
-let leftPtr   = 0;
-let rightPtr  = 0;
-let leftView  = null;
-let rightView = null;
-
-const pending = []; // { targetFrame, status, data1, data2 }, sorted ascending
-
-// AudioWorklet scope doesn't expose atob; polyfill it before calling FluidsynthModule.
-if (typeof atob === 'undefined') {
-  const TABLE = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
-  const LUT = new Uint8Array(256);
-  for (let i = 0; i < 64; i++) LUT[TABLE.charCodeAt(i)] = i;
-
-  globalThis.atob = (b64) => {
-    b64 = b64.replace(/=+$/, '');
-    const n = b64.length;
-    const out = new Uint8Array(Math.floor(n * 3 / 4));
-    let p = 0;
-    for (let i = 0; i < n; i += 4) {
-      const a = LUT[b64.charCodeAt(i)],     b = LUT[b64.charCodeAt(i + 1)];
-      const c = LUT[b64.charCodeAt(i + 2)], d = LUT[b64.charCodeAt(i + 3)];
-      out[p++] = (a << 2) | (b >> 4);
-      if (i + 2 < n) out[p++] = ((b & 15) << 4) | (c >> 2);
-      if (i + 3 < n) out[p++] = ((c &  3) << 6) | d;
-    }
-    // Return binary string as real atob does
-    let str = '';
-    for (let i = 0; i < p; i += 8192)
-      str += String.fromCharCode(...out.subarray(i, i + 8192));
-    return str;
-  };
+function cstr(M, s) {
+  const p = M._malloc(s.length + 1);
+  for (let i = 0; i < s.length; i++) M.HEAPU8[p + i] = s.charCodeAt(i);
+  M.HEAPU8[p + s.length] = 0;
+  return p;
 }
 
-// Kick off WASM initialisation at module load time.
-// FluidsynthModule() returns the module synchronously but the WASM compiles
-// asynchronously; module.ready is the promise that resolves when it's done.
-if (typeof FluidsynthModule !== 'undefined') {
-  // FluidsynthModule({}) returns moduleArg.ready, a Promise that resolves with the module.
-  FluidsynthModule({})
-    .then(module => { M = module; })
-    .catch(err => console.error('[fluidsynth-worklet] WASM init failed:', err));
-} else {
-  console.error('[fluidsynth-worklet] FluidsynthModule not found — was libfluidsynth loaded first?');
-}
-
-// ---- helpers ------------------------------------------------------------
-
-function cstr(str) {
-  const bytes = new TextEncoder().encode(str + '\0');
-  const ptr = M._malloc(bytes.length);
-  new Uint8Array(M.HEAPU8.buffer, ptr, bytes.length).set(bytes);
-  return ptr;
-}
-
-function withCStr(str, fn) {
-  const ptr = cstr(str);
-  try { return fn(ptr); } finally { M._free(ptr); }
-}
-
-function tryInit() {
-  if (!M?._fluid_synth_new) return false;
-
-  const settings = M._fluid_settings_new();
-  withCStr('synth.sample-rate', p => M._fluid_settings_setnum(settings, p, sampleRate));
-
-  synth    = M._fluid_synth_new(settings);
-  leftPtr  = M._malloc(BLOCK * 4);
-  rightPtr = M._malloc(BLOCK * 4);
-  leftView  = new Float32Array(M.HEAPF32.buffer, leftPtr,  BLOCK);
-  rightView = new Float32Array(M.HEAPF32.buffer, rightPtr, BLOCK);
-  return true;
-}
-
-function enqueue(event) {
+function enqueue(ev) {
   let lo = 0, hi = pending.length;
   while (lo < hi) {
     const mid = (lo + hi) >>> 1;
-    pending[mid].targetFrame <= event.targetFrame ? (lo = mid + 1) : (hi = mid);
+    pending[mid].targetFrame <= ev.targetFrame ? (lo = mid + 1) : (hi = mid);
   }
-  pending.splice(lo, 0, event);
+  pending.splice(lo, 0, ev);
 }
 
-// ---- processor ----------------------------------------------------------
-
 class FluidSynthProcessor extends AudioWorkletProcessor {
-  constructor() {
-    super();
-    this._ready = false;
+  constructor(options) {
+    super(options);
+    this._M      = null;
+    this._synth  = 0;
+    this._sfId   = -1;
+    this._lPtr   = 0;
+    this._rPtr   = 0;
+    this._ready  = false;
+
+    const { libSrc, wasmModule } = options.processorOptions;
+
+    // Evaluate the Emscripten bundle and run it with our WASM module.
+    // instantiateWasm bypasses the (now-empty) wasmBinaryFile data URI path.
+    const FM = new Function(libSrc + '\nreturn FluidsynthModule;')();
+    FM({
+      instantiateWasm(imports, cb) {
+        WebAssembly.instantiate(wasmModule, imports).then(inst => cb(inst, wasmModule));
+        return {};
+      },
+    }).then(M => {
+      const settings = M._new_fluid_settings();
+      const kp = cstr(M, 'synth.sample-rate');
+      M._fluid_settings_setnum(settings, kp, sampleRate);
+      M._free(kp);
+
+      // FLUID_ERR = 3; suppress warnings/info from FluidSynth's console output
+      M._fluid_set_log_function(0 /*FLUID_PANIC*/, 0, 0);
+      M._fluid_set_log_function(1 /*FLUID_ERR*/,   0, 0);
+      M._fluid_set_log_function(2 /*FLUID_WARN*/,  0, 0);
+      M._fluid_set_log_function(3 /*FLUID_INFO*/,  0, 0);
+      M._fluid_set_log_function(4 /*FLUID_DBG*/,   0, 0);
+
+      this._synth = M._new_fluid_synth(settings);
+      this._lPtr  = M._malloc(BLOCK * 4);
+      this._rPtr  = M._malloc(BLOCK * 4);
+      this._M     = M;
+      this._ready = true;
+      this.port.postMessage({ type: 'ready' });
+    });
+
     this.port.onmessage = ({ data }) => {
-      switch (data.type) {
-        case 'loadSf2': {
-          if (sfId >= 0) M._fluid_synth_sfunload(synth, sfId, 1);
-          M.FS.writeFile('/sf.sf2', new Uint8Array(data.buffer));
-          sfId = withCStr('/sf.sf2', p => M._fluid_synth_sfload(synth, p, 1));
-          this.port.postMessage({ type: 'sfLoaded', ok: sfId >= 0 });
-          break;
-        }
-        case 'midi':
-          enqueue(data);
-          break;
+      const M = this._M;
+      if (!M) return;
+
+      if (data.type === 'loadSf2') {
+        if (this._sfId >= 0) M._fluid_synth_sfunload(this._synth, this._sfId, 1);
+        M.FS.writeFile('/sf.sf2', new Uint8Array(data.buffer));
+        const pp = cstr(M, '/sf.sf2');
+        this._sfId = M._fluid_synth_sfload(this._synth, pp, 1);
+        M._free(pp);
+        this.port.postMessage({ type: 'sfLoaded', ok: this._sfId >= 0 });
+      } else if (data.type === 'midi') {
+        enqueue(data);
       }
     };
   }
 
   process(_inputs, outputs) {
-    if (!this._ready) {
-      this._ready = tryInit();
-      if (this._ready) this.port.postMessage({ type: 'ready' });
-      else return true;
-    }
+    if (!this._ready) return true;
+
+    const M = this._M, s = this._synth;
 
     while (pending.length && pending[0].targetFrame <= currentFrame + BLOCK) {
       const { status, data1, data2 } = pending.shift();
-      const type = status & 0xF0;
-      const ch   = status & 0x0F;
-      if      (type === 0x90 && data2 > 0)                M._fluid_synth_noteon(synth, ch, data1, data2);
-      else if (type === 0x80 || (type === 0x90 && !data2)) M._fluid_synth_noteoff(synth, ch, data1);
-      else if (type === 0xB0)                              M._fluid_synth_cc(synth, ch, data1, data2);
-      else if (type === 0xE0)                              M._fluid_synth_pitch_bend(synth, ch, (data2 << 7) | data1);
+      const type = status & 0xF0, ch = status & 0x0F;
+      if      (type === 0x90 &&  data2)              M._fluid_synth_noteon(s, ch, data1, data2);
+      else if (type === 0x80 || (type === 0x90 && !data2)) M._fluid_synth_noteoff(s, ch, data1);
+      else if (type === 0xB0)                        M._fluid_synth_cc(s, ch, data1, data2);
+      else if (type === 0xE0)                        M._fluid_synth_pitch_bend(s, ch, (data2 << 7) | data1);
     }
 
-    M._fluid_synth_write_float(synth, BLOCK, leftPtr, 0, 1, rightPtr, 0, 1);
+    M._fluid_synth_write_float(s, BLOCK, this._lPtr, 0, 1, this._rPtr, 0, 1);
 
-    outputs[0]?.[0]?.set(leftView);
-    outputs[0]?.[1]?.set(rightView);
+    // Re-read views each process() call — buffer pointer is stable unless
+    // WASM memory grows, but read via M.HEAPF32.buffer so we always see current memory.
+    const lView = new Float32Array(M.HEAPF32.buffer, this._lPtr, BLOCK);
+    const rView = new Float32Array(M.HEAPF32.buffer, this._rPtr, BLOCK);
+    outputs[0]?.[0]?.set(lView);
+    outputs[0]?.[1]?.set(rView);
 
     return true;
   }

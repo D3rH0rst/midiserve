@@ -6,7 +6,33 @@
     <title>midiserve</title>
   </head>
   <body>
-    <div id="app"></div>
+    <canvas id="piano-canvas"></canvas>
+
+    <div id="badge">
+      <div id="badge-session" hidden>
+        <span id="badge-room"></span>
+        <span id="badge-connected">&#x25CF; connected</span>
+      </div>
+      <div id="badge-sf">
+        <button type="button" id="sf-btn">soundfont</button>
+        <span id="sf-name">default</span>
+        <input id="sf-input" type="file" accept=".sf2" hidden />
+      </div>
+      <button id="disconnect-btn" hidden>disconnect</button>
+    </div>
+
+    <div id="overlay">
+      <div class="join">
+        <span class="title">midiserve</span>
+        <div class="join-row">
+          <input id="room-input" type="text" inputmode="numeric"
+                 maxlength="6" placeholder="000000" autocomplete="off" />
+          <button id="connect-btn">connect</button>
+        </div>
+        <div id="error"></div>
+      </div>
+    </div>
+
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

@@ -1,190 +1,218 @@
 import './style.css';
 import { Soundfont } from 'smplr';
+import { parsePacket } from './midi';
+import { MIDI_OFFSET } from './piano';
+import { PianoView } from './piano-view';
+import { PianoRoll } from './piano-roll';
+import { JitterBuffer } from './jitter-buffer';
+import { FluidSynth } from './fluidsynth';
 
 const WS_URL = `ws://${window.location.hostname}:27124`;
 
-// Jitter buffer constants
-const SAFETY_MARGIN_MS = 20;
-const MIN_BUFFER_MS    = 20;
-const HISTORY_SIZE     = 100;
+// ---- Canvas setup ---------------------------------------------------------
 
-// Binary layout matches the C MidiPacket struct (16 bytes):
-//   [0..7]  uint64 timestamp  (little-endian)  — ms since midiInStart on sender
-//   [8]     uint8  status
-//   [9]     uint8  data1
-//   [10]    uint8  data2
-//   [11..15] padding
-const PACKET_SIZE = 16;
+const canvas = document.querySelector<HTMLCanvasElement>('#piano-canvas')!;
+const ctx    = canvas.getContext('2d')!;
 
-interface MidiPacket {
-  timestamp: bigint;
-  status: number;
-  data1: number;
-  data2: number;
+const view = new PianoView();
+const roll = new PianoRoll(view);
+
+function resize() {
+  canvas.width  = window.innerWidth;
+  canvas.height = window.innerHeight;
+  view.layout(window.innerWidth, window.innerHeight);
+  roll.clear();
+}
+window.addEventListener('resize', resize);
+resize();
+
+// ---- Animation loop -------------------------------------------------------
+
+let lastTime = 0;
+function tick(time: number) {
+  const dt = lastTime ? (time - lastTime) / 1000 : 0;
+  lastTime = time;
+
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  roll.update(dt);
+  roll.draw(ctx);
+  view.draw(ctx);
+
+  requestAnimationFrame(tick);
+}
+requestAnimationFrame(tick);
+
+// ---- Synth interface ------------------------------------------------------
+
+interface Synth {
+  readonly load: PromiseLike<unknown>;
+  start(params: { note: number; velocity: number; time: number }): (time?: number) => void;
+  setCC(cc: number, value: number): void;
+  close?(): void;
 }
 
-function parsePacket(buf: ArrayBuffer): MidiPacket | null {
-  if (buf.byteLength < PACKET_SIZE) return null;
-  const view = new DataView(buf);
-  return {
-    timestamp: view.getBigUint64(0, true),
-    status:    view.getUint8(8),
-    data1:     view.getUint8(9),
-    data2:     view.getUint8(10),
-  };
+function createSynth(audioCtx: AudioContext, sf2Buffer: ArrayBuffer | null): Synth {
+  return sf2Buffer
+    ? new FluidSynth(audioCtx, sf2Buffer)
+    : new Soundfont(audioCtx, { instrument: 'acoustic_grand_piano' });
 }
 
-function hex(n: number) {
-  return '0x' + n.toString(16).padStart(2, '0').toUpperCase();
+// ---- WebSocket / audio ----------------------------------------------------
+
+interface Session {
+  disconnect: () => void;
+  setSoundfont: (buffer: ArrayBuffer | null) => void;
 }
 
-// ---- join screen --------------------------------------------------------
+function connectRoom(
+  room:      string,
+  audioCtx:  AudioContext,
+  sf2Buffer: ArrayBuffer | null,
+  onOpen:    () => void,
+  onFail:    () => void,
+  onClose:   () => void,
+): Session {
+  let synth: Synth = createSynth(audioCtx, sf2Buffer);
+  let synthReady   = synth.load.then(() => {});
+  const jitter     = new JitterBuffer(audioCtx);
 
-function showJoin(onJoin: (room: string) => void) {
-  const app = document.querySelector<HTMLDivElement>('#app')!;
-  app.innerHTML = `
-    <div class="join">
-      <h1>midiserve</h1>
-      <input id="room-input" type="text" inputmode="numeric"
-             maxlength="6" placeholder="000000" autocomplete="off" />
-      <button id="connect-btn">connect</button>
-      <div class="error" id="error"></div>
-    </div>
-  `;
+  const ws      = new WebSocket(`${WS_URL}?room=${room}`);
+  ws.binaryType = 'arraybuffer';
 
-  const input  = app.querySelector<HTMLInputElement>('#room-input')!;
-  const button = app.querySelector<HTMLButtonElement>('#connect-btn')!;
-  const error  = app.querySelector<HTMLDivElement>('#error')!;
+  const stopFns = new Map<number, (t?: number) => void>();
+  let opened = false;
 
-  input.focus();
+  ws.addEventListener('open', () => {
+    opened = true;
+    onOpen();
+  });
 
-  function attempt() {
-    const room = input.value.trim();
-    if (!/^\d{6}$/.test(room)) {
-      error.textContent = 'enter a 6-digit room code';
-      return;
-    }
-    error.textContent = '';
-    onJoin(room);
-  }
-
-  button.addEventListener('click', attempt);
-  input.addEventListener('keydown', (e) => { if (e.key === 'Enter') attempt(); });
-}
-
-// ---- connected screen ---------------------------------------------------
-
-function showConnected(
-  room: string,
-  ws: WebSocket,
-  synth: Soundfont,
-  synthReady: Promise<void>,
-  audioCtx: AudioContext,
-) {
-  const app = document.querySelector<HTMLDivElement>('#app')!;
-  app.innerHTML = `
-    <div class="connected">
-      <div class="status">room <span>${room}</span></div>
-      <div class="event-log" id="log"></div>
-    </div>
-  `;
-
-  const log = app.querySelector<HTMLDivElement>('#log')!;
-
-  // Jitter buffer state
-  let refAudioTime: number | null = null;
-  let refTimestamp: bigint | null = null;
-  let bufferMs = MIN_BUFFER_MS;
-  const excessHistory: number[] = [];
-
-  function updateBuffer(packet: MidiPacket): number {
-    const now = audioCtx.currentTime;
-
-    if (refAudioTime === null) {
-      refAudioTime = now;
-      refTimestamp = packet.timestamp;
-      return now + bufferMs / 1000;
-    }
-
-    const senderDeltaMs  = Number(packet.timestamp - refTimestamp!);
-    const arrivalDeltaMs = (now - refAudioTime) * 1000;
-    const excessMs       = arrivalDeltaMs - senderDeltaMs;
-
-    excessHistory.push(excessMs);
-    if (excessHistory.length > HISTORY_SIZE) excessHistory.shift();
-
-    const maxExcess = Math.max(...excessHistory);
-    const target    = Math.max(maxExcess + SAFETY_MARGIN_MS, MIN_BUFFER_MS);
-
-    if (target > bufferMs) {
-      bufferMs = target;
-    } else if (excessHistory.length === HISTORY_SIZE) {
-      bufferMs = Math.max(bufferMs * 0.995, target);
-    }
-
-    const senderDeltaMs2 = Number(packet.timestamp - refTimestamp!);
-    const scheduledTime  = refAudioTime + bufferMs / 1000 + senderDeltaMs2 / 1000;
-    return Math.max(scheduledTime, now);
-  }
-
-  const stopFns = new Map<number, (time?: number) => void>();
-
-  ws.addEventListener('message', async (e: MessageEvent) => {
-    const buf = e.data instanceof Blob
-      ? await e.data.arrayBuffer()
-      : (e.data as ArrayBuffer);
-
-    const packet = parsePacket(buf);
-    if (!packet) return;
-
-    const entry = document.createElement('div');
-    entry.className = 'entry';
-    entry.innerHTML =
-      `<span class="ts">${packet.timestamp}</span>  ` +
-      `<span class="status">${hex(packet.status)}</span>  ` +
-      `<span class="data">${hex(packet.data1)} ${hex(packet.data2)}</span>`;
-    log.prepend(entry);
-
-    await synthReady;
-
-    const scheduledTime = updateBuffer(packet);
-    const statusType    = packet.status & 0xF0;
-    const note          = packet.data1;
-    const velocity      = packet.data2;
-
-    if (statusType === 0x90 && velocity > 0) {
-      stopFns.get(note)?.(scheduledTime);
-      stopFns.set(note, synth.start({ note, velocity, time: scheduledTime }));
-    } else if (statusType === 0x80 || (statusType === 0x90 && velocity === 0)) {
-      stopFns.get(note)?.(scheduledTime);
-      stopFns.delete(note);
-    } else if (statusType === 0xB0) {
-      synth.setCC(packet.data1, packet.data2);
-    }
+  ws.addEventListener('error', () => {
+    if (!opened) onFail();
   });
 
   ws.addEventListener('close', () => {
-    const entry = document.createElement('div');
-    entry.className = 'entry';
-    entry.textContent = '— disconnected —';
-    log.prepend(entry);
+    if (!opened) return;
+    for (const stop of stopFns.values()) stop();
+    stopFns.clear();
+    onClose();
   });
+
+  ws.addEventListener('message', async (e: MessageEvent) => {
+    const buf = e.data instanceof Blob ? await e.data.arrayBuffer() : (e.data as ArrayBuffer);
+    const pkt = parsePacket(buf);
+    if (!pkt) return;
+
+    await synthReady;
+    const t    = jitter.schedule(pkt.timestamp);
+    const type = pkt.status & 0xF0;
+    const note = pkt.data1;
+    const vel  = pkt.data2;
+    const idx  = note - MIDI_OFFSET;
+
+    if (type === 0x90 && vel > 0) {
+      stopFns.get(note)?.(t);
+      stopFns.set(note, synth.start({ note, velocity: vel, time: t }));
+      view.pressKey(idx);
+      roll.noteOn(idx);
+    } else if (type === 0x80 || (type === 0x90 && vel === 0)) {
+      stopFns.get(note)?.(t);
+      stopFns.delete(note);
+      view.releaseKey(idx);
+      roll.noteOff(idx);
+    } else if (type === 0xB0) {
+      synth.setCC(pkt.data1, pkt.data2);
+    }
+  });
+
+  function setSoundfont(buffer: ArrayBuffer | null): void {
+    for (const stop of stopFns.values()) stop();
+    stopFns.clear();
+    view.releaseAllKeys();
+    roll.clear();
+    synth.close?.();
+    synth      = createSynth(audioCtx, buffer);
+    synthReady = synth.load.then(() => {});
+  }
+
+  return { disconnect: () => ws.close(), setSoundfont };
 }
 
-// ---- entry point --------------------------------------------------------
+// ---- UI -------------------------------------------------------------------
 
-showJoin((room) => {
-  const audioCtx = new AudioContext();
-  const synth = new Soundfont(audioCtx, { instrument: 'acoustic_grand_piano' });
-  const synthReady: Promise<void> = synth.load.then(() => {});
+const overlay        = document.querySelector<HTMLDivElement>('#overlay')!;
+const badgeSession   = document.querySelector<HTMLDivElement>('#badge-session')!;
+const badgeRoom      = document.querySelector<HTMLSpanElement>('#badge-room')!;
+const disconnectBtn  = document.querySelector<HTMLButtonElement>('#disconnect-btn')!;
+const roomInput      = document.querySelector<HTMLInputElement>('#room-input')!;
+const connectBtn     = document.querySelector<HTMLButtonElement>('#connect-btn')!;
+const errorDiv       = document.querySelector<HTMLDivElement>('#error')!;
+const sfInput        = document.querySelector<HTMLInputElement>('#sf-input')!;
+const sfBtn          = document.querySelector<HTMLButtonElement>('#sf-btn')!;
+const sfName         = document.querySelector<HTMLSpanElement>('#sf-name')!;
+roomInput.focus();
 
-  const ws = new WebSocket(`${WS_URL}?room=${room}`);
-  ws.binaryType = 'arraybuffer';
+sfBtn.addEventListener('click', () => sfInput.click());
 
-  ws.addEventListener('open', () => showConnected(room, ws, synth, synthReady, audioCtx));
-
-  ws.addEventListener('error', () => {
-    document.querySelector<HTMLDivElement>('#error')!.textContent =
-      'could not connect to server';
-  });
+sfInput.addEventListener('change', async () => {
+  const file = sfInput.files?.[0] ?? null;
+  sfName.textContent = file?.name ?? 'default';
+  if (currentSession && file) {
+    currentSession.setSoundfont(await file.arrayBuffer());
+  }
 });
+
+let currentSession: Session | null = null;
+
+function showOverlay() {
+  badgeSession.hidden    = true;
+  disconnectBtn.hidden   = true;
+  overlay.hidden         = false;
+  connectBtn.textContent = 'connect';
+  connectBtn.disabled    = false;
+  roomInput.disabled     = false;
+  view.releaseAllKeys();
+  roll.clear();
+  roomInput.focus();
+}
+
+async function attempt() {
+  const room = roomInput.value.trim();
+  if (!/^\d{6}$/.test(room)) { errorDiv.textContent = 'enter a 6-digit room code'; return; }
+  errorDiv.textContent   = '';
+  roomInput.disabled     = true;
+  connectBtn.disabled    = true;
+  connectBtn.textContent = 'connecting…';
+
+  // Create AudioContext synchronously here, before any await, so the browser
+  // treats it as directly triggered by the user gesture and doesn't suspend it.
+  const audioCtx = new AudioContext();
+
+  const sf2File   = sfInput.files?.[0] ?? null;
+  const sf2Buffer = sf2File ? await sf2File.arrayBuffer() : null;
+
+  currentSession = connectRoom(
+    room,
+    audioCtx,
+    sf2Buffer,
+    () => {
+      overlay.hidden        = true;
+      badgeRoom.textContent = room;
+      badgeSession.hidden   = false;
+      disconnectBtn.hidden  = false;
+    },
+    () => {
+      errorDiv.textContent = 'could not connect';
+      currentSession = null;
+      showOverlay();
+    },
+    () => {
+      currentSession = null;
+      showOverlay();
+    },
+  );
+}
+
+disconnectBtn.addEventListener('click', () => currentSession?.disconnect());
+connectBtn.addEventListener('click', attempt);
+roomInput.addEventListener('keydown', e => { if (e.key === 'Enter') attempt(); });
