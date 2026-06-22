@@ -3,25 +3,23 @@ const MIN_BUFFER_MS    = 100;
 const HISTORY_SIZE     = 100;
 
 export class JitterBuffer {
-  private readonly audioCtx: AudioContext;
-  private refAudioTime: number | null = null;
+  private refTime: number | null = null;
   private refTimestamp: bigint | null = null;
   private bufferMs = MIN_BUFFER_MS;
   private excessHistory: number[] = [];
 
-  constructor(audioCtx: AudioContext) { this.audioCtx = audioCtx; }
-
+  // Returns a scheduled playback time in seconds (performance.now() / 1000 basis).
   schedule(timestamp: bigint): number {
-    const now = this.audioCtx.currentTime;
+    const now = performance.now() / 1000;
 
-    if (this.refAudioTime === null) {
-      this.refAudioTime = now;
+    if (this.refTime === null) {
+      this.refTime      = now;
       this.refTimestamp = timestamp;
       return now + this.bufferMs / 1000;
     }
 
     const senderDelta  = Number(timestamp - this.refTimestamp!);
-    const arrivalDelta = (now - this.refAudioTime) * 1000;
+    const arrivalDelta = (now - this.refTime) * 1000;
     const excess       = arrivalDelta - senderDelta;
 
     this.excessHistory.push(excess);
@@ -34,7 +32,7 @@ export class JitterBuffer {
       this.bufferMs = Math.max(this.bufferMs * 0.995, target);
     }
 
-    const scheduledTime = this.refAudioTime + this.bufferMs / 1000 + senderDelta / 1000;
+    const scheduledTime = this.refTime + this.bufferMs / 1000 + senderDelta / 1000;
     return Math.max(scheduledTime, now);
   }
 }

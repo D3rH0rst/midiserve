@@ -11,9 +11,5 @@
   "devDependencies": {
     "typescript": "~6.0.2",
     "vite": "^8.0.12"
-  },
-  "dependencies": {
-    "@enikey87/fluidsynth-emscripten": "^0.1.1",
-    "smplr": "^1.0.0"
   }
 }

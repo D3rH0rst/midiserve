@@ -1,0 +1,3 @@
+[submodule "fluidsynth-wasm"]
+	path = fluidsynth-wasm
+	url = https://github.com/D3rH0rst/fluidsynth-wasm

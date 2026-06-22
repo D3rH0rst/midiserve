@@ -1,5 +1,4 @@
 import './style.css';
-import { Soundfont } from 'smplr';
 import { parsePacket } from './midi';
 import { MIDI_OFFSET } from './piano';
 import { PianoView } from './piano-view';
@@ -42,21 +41,6 @@ function tick(time: number) {
 }
 requestAnimationFrame(tick);
 
-// ---- Synth interface ------------------------------------------------------
-
-interface Synth {
-  readonly load: PromiseLike<unknown>;
-  start(params: { note: number; velocity: number; time: number }): (time?: number) => void;
-  setCC(cc: number, value: number): void;
-  close?(): void;
-}
-
-function createSynth(audioCtx: AudioContext, sf2Buffer: ArrayBuffer | null): Synth {
-  return sf2Buffer
-    ? new FluidSynth(audioCtx, sf2Buffer)
-    : new Soundfont(audioCtx, { instrument: 'acoustic_grand_piano' });
-}
-
 // ---- WebSocket / audio ----------------------------------------------------
 
 interface Session {
@@ -66,15 +50,14 @@ interface Session {
 
 function connectRoom(
   room:      string,
-  audioCtx:  AudioContext,
   sf2Buffer: ArrayBuffer | null,
   onOpen:    () => void,
   onFail:    () => void,
   onClose:   () => void,
 ): Session {
-  let synth: Synth = createSynth(audioCtx, sf2Buffer);
-  let synthReady   = synth.load.then(() => {});
-  const jitter     = new JitterBuffer(audioCtx);
+  let synth      = new FluidSynth(sf2Buffer);
+  let synthReady = synth.load.then(() => {});
+  const jitter   = new JitterBuffer();
 
   const ws      = new WebSocket(`${WS_URL}?room=${room}`);
   ws.binaryType = 'arraybuffer';
@@ -82,15 +65,8 @@ function connectRoom(
   const stopFns = new Map<number, (t?: number) => void>();
   let opened = false;
 
-  ws.addEventListener('open', () => {
-    opened = true;
-    onOpen();
-  });
-
-  ws.addEventListener('error', () => {
-    if (!opened) onFail();
-  });
-
+  ws.addEventListener('open', () => { opened = true; onOpen(); });
+  ws.addEventListener('error', () => { if (!opened) onFail(); });
   ws.addEventListener('close', () => {
     if (!opened) return;
     for (const stop of stopFns.values()) stop();
@@ -130,8 +106,7 @@ function connectRoom(
     stopFns.clear();
     view.releaseAllKeys();
     roll.clear();
-    synth.close?.();
-    synth      = createSynth(audioCtx, buffer);
+    synth = new FluidSynth(buffer);
     synthReady = synth.load.then(() => {});
   }
 
@@ -140,16 +115,16 @@ function connectRoom(
 
 // ---- UI -------------------------------------------------------------------
 
-const overlay        = document.querySelector<HTMLDivElement>('#overlay')!;
-const badgeSession   = document.querySelector<HTMLDivElement>('#badge-session')!;
-const badgeRoom      = document.querySelector<HTMLSpanElement>('#badge-room')!;
-const disconnectBtn  = document.querySelector<HTMLButtonElement>('#disconnect-btn')!;
-const roomInput      = document.querySelector<HTMLInputElement>('#room-input')!;
-const connectBtn     = document.querySelector<HTMLButtonElement>('#connect-btn')!;
-const errorDiv       = document.querySelector<HTMLDivElement>('#error')!;
-const sfInput        = document.querySelector<HTMLInputElement>('#sf-input')!;
-const sfBtn          = document.querySelector<HTMLButtonElement>('#sf-btn')!;
-const sfName         = document.querySelector<HTMLSpanElement>('#sf-name')!;
+const overlay       = document.querySelector<HTMLDivElement>('#overlay')!;
+const badgeSession  = document.querySelector<HTMLDivElement>('#badge-session')!;
+const badgeRoom     = document.querySelector<HTMLSpanElement>('#badge-room')!;
+const disconnectBtn = document.querySelector<HTMLButtonElement>('#disconnect-btn')!;
+const roomInput     = document.querySelector<HTMLInputElement>('#room-input')!;
+const connectBtn    = document.querySelector<HTMLButtonElement>('#connect-btn')!;
+const errorDiv      = document.querySelector<HTMLDivElement>('#error')!;
+const sfInput       = document.querySelector<HTMLInputElement>('#sf-input')!;
+const sfBtn         = document.querySelector<HTMLButtonElement>('#sf-btn')!;
+const sfName        = document.querySelector<HTMLSpanElement>('#sf-name')!;
 roomInput.focus();
 
 sfBtn.addEventListener('click', () => sfInput.click());
@@ -184,16 +159,11 @@ async function attempt() {
   connectBtn.disabled    = true;
   connectBtn.textContent = 'connecting…';
 
-  // Create AudioContext synchronously here, before any await, so the browser
-  // treats it as directly triggered by the user gesture and doesn't suspend it.
-  const audioCtx = new AudioContext();
-
   const sf2File   = sfInput.files?.[0] ?? null;
   const sf2Buffer = sf2File ? await sf2File.arrayBuffer() : null;
 
   currentSession = connectRoom(
     room,
-    audioCtx,
     sf2Buffer,
     () => {
       overlay.hidden        = true;
@@ -201,15 +171,8 @@ async function attempt() {
       badgeSession.hidden   = false;
       disconnectBtn.hidden  = false;
     },
-    () => {
-      errorDiv.textContent = 'could not connect';
-      currentSession = null;
-      showOverlay();
-    },
-    () => {
-      currentSession = null;
-      showOverlay();
-    },
+    () => { errorDiv.textContent = 'could not connect'; currentSession = null; showOverlay(); },
+    () => { currentSession = null; showOverlay(); },
   );
 }
 
